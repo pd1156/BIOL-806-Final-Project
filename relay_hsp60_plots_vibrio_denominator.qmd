@@ -1,0 +1,412 @@
+---
+title: "Relay hsp60 plots — relative abundance within Vibrio"
+format: html
+editor: visual
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+Relative abundance = reads of a group ÷ total **Vibrio** genus hsp60 reads in that sample. Photobacterium, Aliivibrio and the genus-unresolved Vibrionaceae groups are excluded from both the numerator and the denominator, so every bar sums to 100 % of the Vibrio community. Each sample is one pooled sample (no replicates).
+
+## Step 1. Packages
+
+```{r packages}
+library(phyloseq)
+library(dplyr)
+library(tidyr)
+library(tibble)
+library(stringr)
+library(ggplot2)
+```
+
+## Step 2. Load the phyloseq object and make one table
+
+```{r load}
+ps <- readRDS("popy_hsp60_processed.rds")
+
+otu_tab <- as.data.frame(otu_table(ps))
+if (!taxa_are_rows(ps)) otu_tab <- as.data.frame(t(otu_tab))   # hsp groups as rows
+
+tax_tab <- as.data.frame(tax_table(ps))
+
+combined <- tax_tab |>
+  rownames_to_column("hsp_id") |>
+  left_join(rownames_to_column(otu_tab, "hsp_id"), by = "hsp_id") |>
+  mutate(lab_name = case_when(hsp_id == "hsp0014" ~ "MAVP-26",
+                              hsp_id == "hsp0003" ~ "G12408",
+                              hsp_id == "hsp0008" ~ "G13119",
+                              TRUE ~ NA_character_))
+
+# check: 3 rows, and all three should be Genus = Vibrio
+combined |> filter(!is.na(lab_name)) |> select(hsp_id, Genus, Species, lab_name)
+
+# check: what genera exist, so the Vibrio filter below is doing what you expect
+table(combined$Genus, useNA = "ifany")
+```
+
+## Step 3. Sample table: names, order and conditions
+
+```{r samples}
+# same names and order as the MPN figures
+
+key <- tibble::tribble(
+  ~condition,           ~new_name,             ~water_lab, ~salt_lab, ~temp_lab,
+  "TR-1",               "Treatment 1",         "NSW",      "3.2%",    "16°C",
+  "TR-3",               "Treatment 2",         "NSW",      "3.2%",    "21°C",
+  "TR-5",               "Treatment 3",         "NSW",      "1.7%",    "16°C",
+  "TR-4",               "Treatment 4",         "NSW",      "1.7%",    "21°C",
+  "TR-6",               "Treatment 5",         "GBE",      "3.2%",    "16°C",
+  "TR-7",               "Treatment 6",         "GBE",      "1.7%",    "21°C",
+  "TR-2",               "Treatment 7",         "FNSW",     "3.2%",    "16°C",
+  "Hatchery condition", "Hatchery condition",  "FNSW",     "2.7%",    "21°C"
+) |>
+  mutate(label = paste0(new_name, "\n", water_lab, " ", salt_lab, " ", temp_lab))
+
+stages <- c("Pre-\ninoculation", "Post-\ninoculation", "Relay baseline\n(day 0)")
+
+# oyster samples before the relay
+meta_before <- tibble::tribble(
+  ~sample,                 ~x,
+  "PD-2-Un-Oys-R1-new",    "Pre-\ninoculation",
+  "PD-4-Mix-Oys-R1-new",   "Post-\ninoculation",
+  "PD-3-Mix-Oys-R2-new",   "Relay baseline\n(day 0)"
+) |>
+  mutate(panel = "Before relay")
+
+# relay treatment oysters (names like PD-18-Tr-Oys-1-day7-new)
+meta_trt <- tibble(sample = grep("Tr-Oys-\\d-day\\d+", names(combined), value = TRUE)) |>
+  mutate(condition = paste0("TR-", str_extract(sample, "(?<=Tr-Oys-)\\d")),
+         day       = as.numeric(str_extract(sample, "(?<=day)\\d+")))
+
+# hatchery condition (untreated relay) oysters
+meta_hatch <- tibble::tribble(
+  ~sample,                      ~condition,           ~day,
+  "PD-39-Un-Oys-1-day14-new",   "Hatchery condition", 14,
+  "PD-40-Un-Oys-1-day21-new",   "Hatchery condition", 21
+)
+
+meta_relay <- bind_rows(meta_trt, meta_hatch) |>
+  left_join(key, by = "condition") |>
+  mutate(panel = label, x = paste0("Day ", day))
+
+meta_oys <- bind_rows(meta_before, select(meta_relay, sample, x, panel)) |>
+  mutate(panel = factor(panel, levels = c("Before relay", key$label)),
+         x     = factor(x, levels = c(stages, "Day 7", "Day 14", "Day 21")))
+
+# water sources (clean day-14 samples; the contaminated day-0 waters are left out)
+meta_water <- tibble::tribble(
+  ~sample,                 ~x,
+  "PD-6-FP-NSW-R2-new",    "NSW",
+  "PD-8-FP-GBE-R2-new",    "GBE",
+  "PD-9-FP-FNSW-new",      "FNSW"
+) |>
+  mutate(panel = "Water sources",
+         x     = factor(x, levels = c("NSW", "GBE", "FNSW")))
+
+meta_oys |> count(panel)   # check: Before relay = 3, each treatment = 3, hatchery = 2
+```
+
+## Step 4. Long table of Vibrio reads with relative abundance
+
+Everything that is not genus *Vibrio* is dropped here, so `vibrio_reads` is the denominator for every figure in this document.
+
+```{r reads-long}
+all_samples <- c(meta_oys$sample, meta_water$sample)
+
+lab_strains <- c("MAVP-26", "G12408", "G13119")
+other_vp    <- "V. parahaemolyticus (other)"
+
+reads_long <- combined |>
+  select(hsp_id, Genus, Species, lab_name, all_of(all_samples)) |>
+  # keep genus Vibrio; the `| !is.na(lab_name)` guard makes sure the three lab
+  # strains survive even if one of them is annotated oddly
+  filter(Genus == "Vibrio" | !is.na(lab_name)) |>
+  pivot_longer(all_of(all_samples), names_to = "sample", values_to = "reads") |>
+  mutate(reads = as.numeric(reads)) |>
+  group_by(sample) |>
+  mutate(vibrio_reads = sum(reads)) |>
+  ungroup()
+
+# Vibrio reads per sample — low-depth samples are less certain
+reads_long |> distinct(sample, vibrio_reads) |> arrange(vibrio_reads) |> print(n = Inf)
+
+# any sample at zero here will produce NaN downstream
+reads_long |> distinct(sample, vibrio_reads) |> filter(vibrio_reads == 0)
+```
+
+## Shared settings
+
+```{r settings}
+vp_cols <- c("MAVP-26"                     = "#B2182B",   # dark red
+             "G12408"                      = "#EF3B2C",   # red
+             "G13119"                      = "#FC9272",   # salmon
+             "V. parahaemolyticus (other)" = "#FD8D3C")   # orange
+
+# condition names under each panel, like the MPN figures
+panel_theme <- theme(strip.placement  = "outside",
+                     strip.background = element_blank(),
+                     strip.text       = element_text(size = 9, lineheight = 1.1),
+                     axis.text.x      = element_text(size = 8))
+
+# treatment groupings for the split figures
+grp1 <- c("Treatment 1", "Treatment 2", "Treatment 3", "Treatment 4")   # all NSW
+grp2 <- c("Treatment 5", "Treatment 6")                                 # both GBE
+grp3 <- c("Treatment 7", "Hatchery")                                    # both FNSW
+
+# panel labels carry the condition details after a newline, so match on the prefix
+in_grp <- function(panel, prefixes) {
+  grepl(paste0("^(", paste(prefixes, collapse = "|"), ")"), as.character(panel))
+}
+
+pick <- function(df, prefixes) {
+  df |> filter(in_grp(panel, prefixes)) |> mutate(panel = droplevels(panel))
+}
+```
+
+## Plot 1. *V. parahaemolyticus* as a share of the Vibrio community
+
+```{r vp-data}
+vp <- reads_long |>
+  filter(sample %in% meta_oys$sample) |>
+  mutate(category = case_when(lab_name %in% lab_strains          ~ lab_name,
+                              grepl("parahaemolyticus", Species) ~ other_vp,
+                              TRUE                               ~ NA_character_)) |>
+  filter(!is.na(category)) |>
+  group_by(sample, category, vibrio_reads) |>
+  summarise(reads = sum(reads), .groups = "drop") |>
+  mutate(pct      = 100 * reads / vibrio_reads,
+         category = factor(category, levels = c(lab_strains, other_vp))) |>
+  left_join(meta_oys, by = "sample")
+
+# "ND" where no V. parahaemolyticus was detected
+vp_nd <- vp |>
+  group_by(panel, x) |>
+  summarise(total = sum(reads), .groups = "drop") |>
+  filter(total == 0)
+
+plot_vp <- function(data, nd,
+                    ylab = "V. parahaemolyticus (% of Vibrio reads)",
+                    ymax = NA) {
+  p <- ggplot(data, aes(x, pct, fill = category)) +
+    geom_col(width = 0.7) +
+    facet_grid(~ panel, scales = "free_x", space = "free_x", switch = "x") +
+    scale_fill_manual(values = vp_cols, name = NULL, drop = FALSE) +
+    labs(x = NULL, y = ylab) +
+    theme_classic(base_size = 12) +
+    panel_theme
+  if (nrow(nd) > 0) {
+    p <- p + geom_text(data = nd, aes(x, 0, label = "ND"), inherit.aes = FALSE,
+                       vjust = -0.5, size = 3)
+  }
+  if (!is.na(ymax)) p <- p + coord_cartesian(ylim = c(0, ymax))
+  p
+}
+
+# should print non-zero row counts for all three groups
+sapply(list(grp1 = grp1, grp2 = grp2, grp3 = grp3),
+       function(g) nrow(pick(vp, g)))
+```
+
+## The relative abundance of vp before relay in a table
+
+```{r}
+library(flextable)
+flextable(vp)
+```
+
+### Plot 1a. Before the relay
+
+Kept on its own axis — the post-inoculation sample is far higher than anything in the relay panels.
+
+```{r plot1a-vp-before, fig.width=5.5, fig.height=5}
+plot_vp(filter(vp, panel == "Before relay"),
+        filter(vp_nd, panel == "Before relay"))
+ggsave("seq_plot1a_vp_before_relay.png", width = 12, height = 6.5, dpi = 300)
+```
+
+### Plot 1b. Relay conditions — NSW (Treatments 1–4)
+
+```{r plot1b1-vp-nsw, fig.width=9, fig.height=5}
+ymax <- max(vp$pct[vp$panel != "Before relay"], na.rm = TRUE)
+
+plot_vp(pick(vp, grp1), pick(vp_nd, grp1), ymax = ymax)
+ggsave("seq_plot1b1_vp_relay_t1-4.png", width = 12, height = 6.5, dpi = 300)
+```
+
+### Plot 1c. Relay conditions — GBE (Treatments 5–6)
+
+```{r plot1b2-vp-gbe, fig.width=5.5, fig.height=5}
+ymax <- vp |>
+  filter(panel != "Before relay") |>
+  group_by(sample) |>
+  summarise(height = sum(pct), .groups = "drop") |>
+  pull(height) |>
+  max(na.rm = TRUE)
+plot_vp(pick(vp, grp2), pick(vp_nd, grp2), ymax = ymax)
+ggsave("seq_plot1b2_vp_relay_t5-6.png", width = 12, height = 6.5, dpi = 300)
+```
+
+### Plot 1d. Relay conditions — FNSW (Treatment 7 and hatchery)
+
+```{r plot1b3-vp-fnsw, fig.width=5.5, fig.height=5}
+plot_vp(pick(vp, grp3), pick(vp_nd, grp3), ymax = ymax)
+ggsave("seq_plot1b3_vp_relay_t7_hatchery.png", width = 5.5, height = 5, dpi = 300)
+```
+
+Plots 1b–1d share one y-axis ceiling (`ymax`), so bar heights are comparable across the three figures.
+
+## Community composition within Vibrio
+
+```{r community-data}
+# ---- 1. categories ----
+comm_all <- reads_long |>
+  mutate(category = case_when(lab_name %in% lab_strains          ~ lab_name,
+                              grepl("parahaemolyticus", Species) ~ other_vp,
+                              TRUE                               ~ Species)) |>
+  filter(reads > 0) |>
+  group_by(sample, category) |>
+  summarise(reads = sum(reads), .groups = "drop") |>
+  group_by(sample) |>
+  mutate(rel_abund = 100 * reads / sum(reads)) |>
+  ungroup()
+
+# ---- 2. clearer label for the unresolved Vibrio groups ----
+comm_all <- comm_all |>
+  mutate(category = recode(as.character(category),
+    "Vibrio (unassigned)" = "Vibrio spp. (unresolved)",
+    "Vibrio genomosp"     = "Vibrio genomosp."
+  ))
+
+# ---- 3. lump rare species into "Other" ----
+keep <- comm_all |>
+  group_by(category) |>
+  summarise(m = max(rel_abund), .groups = "drop") |>
+  filter(category %in% c(lab_strains, other_vp) | m >= 2) |>
+  pull(category)
+
+comm_all <- comm_all |>
+  mutate(category = ifelse(category %in% keep, category, "Other")) |>
+  group_by(sample, category) |>
+  summarise(reads = sum(reads), rel_abund = sum(rel_abund), .groups = "drop")
+
+# ---- 4. colours: warm only for V. parahaemolyticus, consistent across figures ----
+fig_cols <- c(vp_cols,
+              "Vibrio cyclitrophicus"    = "#66C2A5",   # teal
+              "Vibrio natriegens"        = "#8C510A",   # brown
+              "Vibrio hepatarius"        = "#E78AC3",   # pink
+              "Vibrio spp. (unresolved)" = "#8DA0CB",   # blue-grey
+              "Vibrio genomosp."         = "#80B1D3",   # light blue
+              "Vibrio toranzoniae"       = "#33A02C",   # green
+              "Vibrio splendidus"        = "#FFD92F",   # yellow
+              "Vibrio lentus"            = "#E5C494",   # tan
+              "Vibrio kanaloae"          = "#2C3E73",   # navy
+              "Vibrio vulnificus"        = "#B3B3B3")   # grey
+
+species   <- sort(setdiff(unique(comm_all$category), c(lab_strains, other_vp, "Other")))
+need_col  <- setdiff(species, names(fig_cols))
+extra_pal <- c("#1F78B4", "#BEBADA", "#B3DE69", "#FCCDE5", "#BC80BD",
+               "#CCEBC5", "#8DD3C7", "#D9D9D9", "#666666", "#A6CEE3",
+               "#CAB2D6", "#6A3D9A", "#B15928", "#FDBF6F", "#999999")
+
+if (length(need_col) > length(extra_pal))
+  warning("more species than colours - raise the m >= 2 threshold")
+
+cols <- c(fig_cols,
+          setNames(extra_pal[seq_along(need_col)], need_col),
+          "Other" = "#CCCCCC")
+
+# ---- 5. stacking order: lab strains on top, then other VP, species, Other last ----
+stack_order <- c(lab_strains, other_vp, species, "Other")
+stack_order <- stack_order[stack_order %in% comm_all$category]
+
+comm_all <- comm_all |> mutate(category = factor(category, levels = stack_order))
+
+length(stack_order)   # legend size — aim for 12 or fewer
+
+# every sample should sum to 100
+comm_all |> group_by(sample) |> summarise(total = sum(rel_abund)) |> print(n = Inf)
+
+# ---- 6. plotting function ----
+plot_comm <- function(data, ylab = "% of Vibrio reads") {
+  ggplot(data, aes(x, rel_abund, fill = category)) +
+    geom_col(width = 0.75) +
+    facet_grid(~ panel, scales = "free_x", space = "free_x", switch = "x") +
+    scale_fill_manual(values = cols,
+                      breaks = stack_order[stack_order %in% data$category],
+                      name = NULL) +
+    scale_y_continuous(breaks = seq(0, 100, 25), expand = c(0, 0)) +
+    labs(x = NULL, y = ylab) +
+    theme_classic(base_size = 12) +
+    panel_theme +
+    theme(legend.text = element_text(size = 9))
+}
+```
+
+## Plot 2. Oyster Vibrio community
+
+```{r plot2-all, fig.width=16, fig.height=6.5}
+comm_oys   <- inner_join(comm_all, meta_oys,   by = "sample")
+comm_water <- inner_join(comm_all, meta_water, by = "sample")
+
+plot_comm(comm_oys)
+ggsave("seq_plot2_oyster_community.png", width = 16, height = 6.5, dpi = 300)
+```
+
+### Plot 2a. NSW conditions (Treatments 1–4)
+
+```{r plot2a-nsw, fig.width=12, fig.height=6.5}
+plot_comm(pick(comm_oys, grp1))
+ggsave("seq_plot2a_community_t1-4.png", width = 12, height = 6.5, dpi = 300)
+```
+
+### Plot 2b. GBE conditions (Treatments 5–6)
+
+```{r plot2b-gbe, fig.width=7, fig.height=6.5}
+plot_comm(pick(comm_oys, grp2))
+ggsave("seq_plot2b_community_t5-6.png", width = 7, height = 6.5, dpi = 300)
+```
+
+### Plot 2c. FNSW conditions (Treatment 7 and hatchery)
+
+```{r plot2c-fnsw, fig.width=7, fig.height=6.5}
+plot_comm(pick(comm_oys, grp3))
+ggsave("seq_plot2c_community_t7_hatchery.png", width = 7, height = 6.5, dpi = 300)
+```
+
+## Plot 3. Water sources
+
+```{r plot3-water, fig.width=6.5, fig.height=6}
+plot_comm(comm_water)
+ggsave("seq_plot3_water_sources.png", width = 6.5, height = 6, dpi = 300)
+```
+
+\##
+
+```{r}
+plot_comm(filter(comm_oys,panel== "Before relay"))
+```
+
+## Table: relative abundance of three species of interest
+
+Exact values for your notes or a slide table (% of all hsp60 reads).
+
+```{r table-species}
+label_species <- c("Vibrio cyclitrophicus", "Vibrio natriegens", "Vibrio hepatarius")
+
+ table <- comm_all |>
+  inner_join(bind_rows(mutate(meta_oys, x = as.character(x), panel = as.character(panel)),
+                       mutate(meta_water, x = as.character(x))),
+             by = "sample") |>
+  filter(category %in% label_species) |>
+  mutate(rel_abund = round(rel_abund, 1),
+         category  = as.character(category),
+         panel = str_replace_all(panel, "\n", " "),
+         x     = str_replace_all(x, "\n", " ")) |>
+  select(panel, x, category, rel_abund) |>
+  pivot_wider(names_from = category, values_from = rel_abund, values_fill = 0) |>
+  print(n = Inf)
+ library(flextable)
+ flextable(table)
+```
