@@ -1,0 +1,627 @@
+---
+title: "Oyster relay pilot — combined statistical analysis (v3)"
+subtitle: "tlh qPCR-MPN and Vibrio-centric hsp60, Vibrio-only scale"
+author: "Popy Rani Debi"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    embed-resources: true
+execute:
+  warning: false
+---
+
+
+```{r}
+#| label: packages
+library(readxl); library(readr); library(dplyr); library(tidyr)
+library(tibble); library(phyloseq)
+cat("R version:", R.version.string, "\n")
+```
+
+---
+
+# 1. MPN data
+
+```{r}
+#| label: mpn-load
+mpn <- read_excel("Updated MPN results.xlsx", sheet = "Sheet3", skip = 0)
+cat("columns read:", ncol(mpn), "(expect 17)\n")
+if (ncol(mpn) != 17)
+  warning("column count is not 17 - check the sheet layout before trusting the names below")
+
+names(mpn) <- c("group","condition","water","salt","temp","day",
+                "rep1_code","rep1","rep2_code","rep2",
+                "log_rep1","log_rep2","geomean","log_geomean",
+                "log_reduction","pct_removed","notes")
+
+to_num <- function(x) if (is.numeric(x)) x else parse_number(as.character(x))
+
+mpn <- mpn %>%
+  filter(!is.na(day)) %>%
+  mutate(group     = trimws(group),
+         rep1_flag = case_when(grepl(">", rep1) ~ ">", grepl("<", rep1) ~ "<", TRUE ~ "="),
+         rep2_flag = case_when(grepl(">", rep2) ~ ">", grepl("<", rep2) ~ "<", TRUE ~ "="),
+         across(c(rep1, rep2, geomean), to_num))
+
+key <- tribble(
+  ~condition,           ~new_name,            ~water_lab, ~salt_num, ~temp_num,
+  "TR-1",               "Treatment 1",        "NSW",      3.2,       16,
+  "TR-3",               "Treatment 2",        "NSW",      3.2,       21,
+  "TR-5",               "Treatment 3",        "NSW",      1.7,       16,
+  "TR-4",               "Treatment 4",        "NSW",      1.7,       21,
+  "TR-6",               "Treatment 5",        "GBE",      3.2,       16,
+  "TR-7",               "Treatment 6",        "GBE",      1.7,       21,
+  "TR-2",               "Treatment 7",        "FNSW",     3.2,       16,
+  "Hatchery condition", "Hatchery condition", "FNSW",     2.7,       21
+) %>%
+  mutate(label = paste0(water_lab, " ", salt_num, "% ", temp_num, "C"))
+
+baseline <- mpn %>%
+  filter(grepl("relay start", group, ignore.case = TRUE)) %>%
+  pull(geomean)
+stopifnot(length(baseline) == 1, is.finite(baseline))
+cat("relay baseline:", round(baseline), "MPN/g\n")
+
+trt <- mpn %>%
+  filter(group == "Treatment") %>%
+  mutate(day = as.numeric(day)) %>%
+  left_join(key, by = "condition") %>%
+  mutate(log_change = log10(geomean) - log10(baseline),
+         log_red    = -log_change)       # positive = Vp removed
+
+# CHECK: every treatment row matched the key
+cat("unmatched conditions:", sum(is.na(trt$new_name)), "\n")
+cat("treatment rows:", nrow(trt), "(expect 23)\n")
+trt %>% select(new_name, label, day, geomean, log_red) %>% arrange(new_name, day)
+```
+
+```{r}
+#| label: censoring
+cens <- trt %>%
+  filter(rep1_flag != "=" | rep2_flag != "=") %>%
+  select(new_name, day, rep1, rep1_flag, rep2, rep2_flag, geomean)
+cat("treatment rows with a censored replicate:", nrow(cens), "\n")
+if (nrow(cens) > 0) print(cens)
+```
+
+```{r}
+#| label: tech-reps
+rep_prec <- trt %>%
+  filter(rep1_flag == "=", rep2_flag == "=",
+         !is.na(rep1), !is.na(rep2), rep1 > 0, rep2 > 0) %>%
+  mutate(log_diff = abs(log10(rep1) - log10(rep2)))
+cat("n pairs:", nrow(rep_prec), "\n")
+cat("median |difference| between technical replicates:",
+    round(median(rep_prec$log_diff), 3), "log\n")
+cat("max:", round(max(rep_prec$log_diff), 3), "log\n")
+```
+
+This is assay precision. Compare with the between-condition differences in
+section B — if they are the same size, the conditions are not distinguishable.
+
+---
+
+# 2. hsp60 data — Vibrio only
+
+```{r}
+#| label: hsp60-load
+ps <- readRDS("popy_hsp60_processed.rds")
+ps_sp <- tax_glom(ps, taxrank = "Species", NArm = FALSE)
+
+# ORIENTATION-SAFE extraction: phyloseq may store taxa as rows or as columns,
+# and t() on the wrong orientation silently produces a transposed, wrong table.
+as_sample_matrix <- function(ps_obj) {
+  m <- as(otu_table(ps_obj), "matrix")
+  if (taxa_are_rows(ps_obj)) m <- t(m)
+  as.data.frame(m, stringsAsFactors = FALSE)
+}
+cat("taxa_are_rows:", taxa_are_rows(ps_sp), "\n")
+cat("samples:", nsamples(ps_sp), " taxa:", ntaxa(ps_sp), "\n")
+
+tt <- as.data.frame(tax_table(ps_sp), stringsAsFactors = FALSE)
+sp <- as.character(tt$Species)
+gn <- if ("Genus" %in% colnames(tt)) as.character(tt$Genus) else rep(NA_character_, nrow(tt))
+
+is_vibrio <- (!is.na(gn) & grepl("^Vibrio", gn)) |
+             (!is.na(sp) & grepl("^Vibrio", sp))
+
+cat("taxa total:", length(is_vibrio), " Vibrio:", sum(is_vibrio),
+    " non-Vibrio:", sum(!is_vibrio), "\n")
+
+if (sum(!is_vibrio) > 0) {
+  cat("non-Vibrio taxa dropped (top by total reads):\n")
+  dropped <- sort(taxa_sums(ps_sp)[!is_vibrio], decreasing = TRUE)
+  print(utils::head(dropped, 10))
+} else {
+  cat("no non-Vibrio taxa present\n")
+}
+
+stopifnot(sum(is_vibrio) > 0)
+ps_vib <- prune_taxa(is_vibrio, ps_sp)
+stopifnot(ntaxa(ps_vib) == sum(is_vibrio))
+```
+
+```{r}
+#| label: nonvibrio-share
+all_reads <- rowSums(as_sample_matrix(ps_sp))
+vib_reads <- rowSums(as_sample_matrix(ps_vib))
+stopifnot(identical(names(all_reads), names(vib_reads)))
+
+share <- data.frame(sample = names(all_reads),
+                    total_reads  = as.numeric(all_reads),
+                    vibrio_reads = as.numeric(vib_reads),
+                    stringsAsFactors = FALSE)
+share$pct_nonvibrio <- ifelse(share$total_reads > 0,
+  round(100 * (share$total_reads - share$vibrio_reads) / share$total_reads, 1), NA)
+utils::head(share[order(-share$pct_nonvibrio), ], 12)
+```
+
+How much was excluded per sample. If this varies a lot, that variation is exactly
+what the Vibrio-only denominator removes from your percentages.
+
+```{r}
+#| label: hsp60-tables
+safe_names <- function(ps_obj) {
+  nm <- as.character(tax_table(ps_obj)[, "Species"])
+  nm[is.na(nm) | nm == ""] <- "unassigned"
+  make.unique(nm)
+}
+
+raw <- as_sample_matrix(ps_vib)
+stopifnot(ncol(raw) == ntaxa(ps_vib))
+colnames(raw) <- safe_names(ps_vib)
+
+vp_cols <- grep("parahaemolyticus", colnames(raw))
+cat("Vp columns:", length(vp_cols), "->",
+    paste(colnames(raw)[vp_cols], collapse = ", "), "\n")
+stopifnot(length(vp_cols) >= 1)
+
+rs <- rowSums(raw)
+depth_tab <- data.frame(
+  sample       = rownames(raw),
+  vibrio_reads = as.numeric(rs),
+  vp_reads     = as.numeric(rowSums(raw[, vp_cols, drop = FALSE])),
+  stringsAsFactors = FALSE
+)
+
+# percentages of VIBRIO reads; zero-read samples become 0, not NaN
+pct_mat <- sweep(as.matrix(raw), 1, ifelse(rs > 0, rs, NA_real_), "/") * 100
+pct_mat[is.na(pct_mat)] <- 0
+pct <- as.data.frame(pct_mat, stringsAsFactors = FALSE)
+pct$sample <- rownames(raw)
+
+grab <- function(df, pattern) {
+  hit <- grep(pattern, colnames(df))
+  if (length(hit) == 0) {
+    warning("no column matched: ", pattern)
+    return(rep(NA_real_, nrow(df)))
+  }
+  as.numeric(rowSums(as.matrix(df[, hit, drop = FALSE])))
+}
+```
+
+```{r}
+#| label: hsp60-map
+# Oys-N in the sample name corresponds to TR-N in the MPN key
+sample_map <- tribble(
+  ~sample,                      ~condition,           ~day,
+  "PD-18-Tr-Oys-1-day7-new",    "TR-1",                7,
+  "PD-19-Tr-Oys-1-day14-new",   "TR-1",               14,
+  "PD-20-Tr-Oys-1-day21-new",   "TR-1",               21,
+  "PD-21-Tr-Oys-2-day7-new",    "TR-2",                7,
+  "PD-22-Tr-Oys-2-day14-new",   "TR-2",               14,
+  "PD-23-Tr-Oys-2-day21-new",   "TR-2",               21,
+  "PD-24-Tr-Oys-3-day7-new",    "TR-3",                7,
+  "PD-25-Tr-Oys-3-day14-new",   "TR-3",               14,
+  "PD-26-Tr-Oys-3-day21-new",   "TR-3",               21,
+  "PD-27-Tr-Oys-4-day7-new",    "TR-4",                7,
+  "PD-28-Tr-Oys-4-day14-new",   "TR-4",               14,
+  "PD-29-Tr-Oys-4-day21-new",   "TR-4",               21,
+  "PD-30-Tr-Oys-5-day7-new",    "TR-5",                7,
+  "PD-31-Tr-Oys-5-day14-new",   "TR-5",               14,
+  "PD-32-Tr-Oys-5-day21-new",   "TR-5",               21,
+  "PD-33-Tr-Oys-6-day7-new",    "TR-6",                7,
+  "PD-34-Tr-Oys-6-day14-new",   "TR-6",               14,
+  "PD-35-Tr-Oys-6-day21-new",   "TR-6",               21,
+  "PD-36-Tr-Oys-7-day7-new",    "TR-7",                7,
+  "PD-37-Tr-Oys-7-day14-new",   "TR-7",               14,
+  "PD-38-Tr-Oys-7-day21-new",   "TR-7",               21,
+  "PD-39-Un-Oys-1-day14-new",   "Hatchery condition", 14,
+  "PD-40-Un-Oys-1-day21-new",   "Hatchery condition", 21
+)
+
+# CHECK: every mapped sample exists in the phyloseq object
+missing <- setdiff(sample_map$sample, rownames(raw))
+cat("mapped samples not found in phyloseq:", length(missing), "\n")
+if (length(missing)) print(missing)
+stopifnot(length(missing) == 0)
+
+hsp <- sample_map %>%
+  left_join(pct,       by = "sample") %>%
+  left_join(depth_tab, by = "sample")
+
+hsp <- as.data.frame(hsp, stringsAsFactors = FALSE)   # rowSums needs a plain frame
+hsp$cyc    <- grab(hsp, "cyclitrophicus")
+hsp$hep    <- grab(hsp, "hepatarius")
+hsp$nat    <- grab(hsp, "natriegens")
+hsp$vp_pct <- ifelse(hsp$vibrio_reads > 0,
+                     100 * hsp$vp_reads / hsp$vibrio_reads, NA_real_)
+hsp$lod    <- ifelse(hsp$vibrio_reads > 0, 100 / hsp$vibrio_reads, NA_real_)
+
+cat("NA counts (should all be 0):\n")
+print(sapply(hsp[, c("cyc","hep","nat","vp_pct")], function(x) sum(is.na(x))))
+cat("\nrow sums of the three taxa (sanity: each <= 100):\n")
+print(round(range(hsp$cyc + hsp$hep + hsp$nat), 2))
+```
+
+```{r}
+#| label: join
+dat <- trt %>%
+  select(condition, new_name, label, water_lab, salt_num, temp_num, day,
+         geomean, log_change, log_red) %>%
+  left_join(hsp %>% select(condition, day, cyc, hep, nat,
+                           vibrio_reads, vp_reads, vp_pct, lod),
+            by = c("condition", "day"))
+
+# CHECKS on the join
+cat("rows (expect 23):", nrow(dat), "\n")
+cat("rows missing hsp60 data:", sum(is.na(dat$cyc)), "\n")
+cat("duplicated condition-day pairs:",
+    sum(duplicated(dat[, c("condition", "day")])), "\n")
+stopifnot(nrow(dat) == 23, sum(duplicated(dat[, c("condition","day")])) == 0)
+
+dat %>% select(label, day, log_red, cyc, hep, nat, vp_pct) %>% arrange(label, day)
+```
+
+---
+
+# A. Time effects — primary results
+
+```{r}
+#| label: time-check
+paired <- dat %>%
+  filter(new_name != "Hatchery condition") %>%
+  arrange(new_name, day)
+
+cat("rows (expect 21):", nrow(paired), "\n")
+cat("conditions (expect 7):", length(unique(paired$new_name)), "\n")
+cat("missing log_red:", any(is.na(paired$log_red)), "\n")
+print(table(paired$new_name, paired$day))
+stopifnot(nrow(paired) == 21, !any(is.na(paired$log_red)))
+```
+
+```{r}
+#| label: time
+m <- matrix(paired$log_red, ncol = 3, byrow = TRUE,
+            dimnames = list(unique(paired$new_name), c("day7","day14","day21")))
+print(round(m, 3))
+stopifnot(dim(m) == c(7, 3), !any(is.na(m)))
+
+d7 <- m[, "day7"]; d14 <- m[, "day14"]; d21 <- m[, "day21"]
+
+wilcox.test(d7, d21, paired = TRUE)
+cat("Vp declined in", sum(d21 > d7), "of", length(d7), "conditions\n")
+cat("median additional reduction:", round(median(d21 - d7), 3), "log\n")
+cat("range:", round(range(d21 - d7), 3), "\n")
+cat("floor for 7 pairs:", round(2 / 2^7, 4), "\n")
+
+friedman.test(m)
+cat("rank sums by day:\n"); print(colSums(t(apply(m, 1, rank))))
+
+p12 <- c(wilcox.test(d7,  d14, paired = TRUE)$p.value,
+         wilcox.test(d14, d21, paired = TRUE)$p.value)
+data.frame(interval = c("7 -> 14", "14 -> 21"),
+           p = round(p12, 4), q_BH = round(p.adjust(p12, "BH"), 4))
+```
+
+---
+
+# B. Between-condition comparisons
+
+```{r}
+#| label: between
+d21dat  <- dat %>% filter(day == 21)
+stopifnot(nrow(d21dat) == 8)
+
+floor_p <- function(n1, n2) 2 / choose(n1 + n2, n1)
+
+compare <- function(a, b, nm) {
+  tst <- suppressWarnings(wilcox.test(a, b, exact = TRUE))
+  data.frame(comparison = nm, n_a = length(a), n_b = length(b),
+             mean_a = round(mean(a), 3), mean_b = round(mean(b), 3),
+             diff = round(mean(a) - mean(b), 3),
+             p = round(tst$p.value, 4),
+             floor = round(floor_p(length(a), length(b)), 4),
+             stringsAsFactors = FALSE)
+}
+
+rbind(
+  compare(d21dat$log_red[d21dat$temp_num == 21],
+          d21dat$log_red[d21dat$temp_num == 16],  "21C vs 16C"),
+  compare(d21dat$log_red[d21dat$salt_num == 3.2],
+          d21dat$log_red[d21dat$salt_num == 1.7], "3.2% vs 1.7%"),
+  compare(d21dat$log_red[d21dat$water_lab != "GBE"],
+          d21dat$log_red[d21dat$water_lab == "GBE"], "NSW+FNSW vs GBE")
+)
+
+d21dat %>% select(label, log_red) %>% arrange(desc(log_red))
+cat("\nmeasurement uncertainty is +/-0.5 log, so a DIFFERENCE needs to exceed ~",
+    round(sqrt(2) * 0.5, 2), " log to be distinguishable\n", sep = "")
+cat("best - worst =", round(max(d21dat$log_red) - min(d21dat$log_red), 3), "log\n")
+```
+
+---
+
+# C. NSW 2x2 estimates with the consistency check
+
+```{r}
+#| label: factorial
+nsw <- dat %>% filter(water_lab == "NSW")
+cell <- function(s, t, d) {
+  v <- nsw$log_red[nsw$salt_num == s & nsw$temp_num == t & nsw$day == d]
+  stopifnot(length(v) == 1)
+  v
+}
+
+do.call(rbind, lapply(c(7, 14, 21), function(d) {
+  data.frame(
+    day = d,
+    salinity_3.2_minus_1.7 =
+      round(mean(c(cell(3.2,16,d), cell(3.2,21,d))) -
+            mean(c(cell(1.7,16,d), cell(1.7,21,d))), 3),
+    temperature_21_minus_16 =
+      round(mean(c(cell(3.2,21,d), cell(1.7,21,d))) -
+            mean(c(cell(3.2,16,d), cell(1.7,16,d))), 3),
+    interaction =
+      round(((cell(3.2,21,d) - cell(1.7,21,d)) -
+             (cell(3.2,16,d) - cell(1.7,16,d))) / 2, 3))
+}))
+```
+
+An effect holding its sign across all three days is credible. One that flips is not.
+
+---
+
+# D1. Taxa vs temperature — replicated 4 v 4
+
+```{r}
+#| label: taxa-temp
+taxon_temp <- function(v) {
+  a <- d21dat[[v]][d21dat$temp_num == 21]
+  b <- d21dat[[v]][d21dat$temp_num == 16]
+  tst <- suppressWarnings(wilcox.test(a, b, exact = TRUE))
+  data.frame(taxon = v,
+             cold_mean = round(mean(b), 2), warm_mean = round(mean(a), 2),
+             p = round(tst$p.value, 4),
+             separation = if (min(a) > max(b) || max(a) < min(b))
+                            "PERFECT" else "overlapping",
+             stringsAsFactors = FALSE)
+}
+do.call(rbind, lapply(c("cyc","hep","nat"), taxon_temp))
+```
+
+```{r}
+#| label: cyc-change
+chg <- dat %>%
+  filter(day %in% c(14, 21), !is.na(cyc)) %>%
+  group_by(label, temp_num, salt_num) %>%
+  summarise(cyc_d14 = cyc[day == 14], cyc_d21 = cyc[day == 21],
+            delta_cyc = cyc[day == 21] - cyc[day == 14], .groups = "drop") %>%
+  arrange(temp_num, delta_cyc)
+print(as.data.frame(chg))
+
+suppressWarnings(
+  wilcox.test(chg$delta_cyc[chg$temp_num == 21],
+              chg$delta_cyc[chg$temp_num == 16], exact = TRUE))
+```
+
+---
+
+# D2. Hepatarius — temperature combined with low salinity
+
+
+
+```{r}
+#| label: hep-cells
+hep_cells <- dat %>%
+  filter(!is.na(hep)) %>%
+  group_by(salt_num, temp_num) %>%
+  summarise(n_tanks   = length(unique(label)),
+            hep_peak  = round(max(hep), 2),
+            hep_mean  = round(mean(hep), 2),
+            tanks     = paste(sort(unique(label)), collapse = "; "),
+            .groups = "drop") %>%
+  arrange(temp_num, salt_num)
+as.data.frame(hep_cells)
+```
+
+Two cells contain a single tank, so the interaction **cannot be formally tested**.
+What follows is the pattern, reported honestly.
+
+## Is hepatarius highest in the low-salinity warm conditions?
+
+```{r}
+#| label: hep-rank
+hep_rank <- dat %>%
+  filter(!is.na(hep)) %>%
+  group_by(label, salt_num, temp_num) %>%
+  summarise(hep_peak = max(hep), .groups = "drop") %>%
+  mutate(lowsal_warm = (salt_num == 1.7 & temp_num == 21)) %>%
+  arrange(desc(hep_peak)) %>%
+  mutate(rank = row_number())
+as.data.frame(hep_rank)
+
+a <- hep_rank$hep_peak[hep_rank$lowsal_warm]
+b <- hep_rank$hep_peak[!hep_rank$lowsal_warm]
+cat("\nlow-salinity warm tanks:", length(a), " others:", length(b), "\n")
+cat("ranks held by low-salinity warm tanks:",
+    paste(hep_rank$rank[hep_rank$lowsal_warm], collapse = ", "), "\n")
+cat("perfect separation:", min(a) > max(b), "\n")
+
+suppressWarnings(wilcox.test(a, b, exact = TRUE))
+cat("two-sided floor for", length(a), "v", length(b), ":",
+    round(floor_p(length(a), length(b)), 4), "\n")
+cat("one-sided floor:", round(floor_p(length(a), length(b)) / 2, 4), "\n")
+```
+
+
+
+## Does it separate on temperature alone, or on salinity alone?
+
+```{r}
+#| label: hep-marginals
+marg <- function(grp, nm) {
+  a <- hep_rank$hep_peak[grp]; b <- hep_rank$hep_peak[!grp]
+  tst <- suppressWarnings(wilcox.test(a, b, exact = TRUE))
+  data.frame(split = nm, n_in = length(a), n_out = length(b),
+             mean_in = round(mean(a), 2), mean_out = round(mean(b), 2),
+             p = round(tst$p.value, 4),
+             floor = round(floor_p(length(a), length(b)), 4),
+             stringsAsFactors = FALSE)
+}
+rbind(
+  marg(hep_rank$temp_num == 21,                              "warm (21C) vs cold"),
+  marg(hep_rank$salt_num == 1.7,                             "low salinity vs higher"),
+  marg(hep_rank$salt_num == 1.7 & hep_rank$temp_num == 21,   "low salinity AND warm")
+)
+```
+
+
+## Trajectory in the two low-salinity warm tanks
+
+```{r}
+#| label: hep-traj
+dat %>%
+  filter(salt_num == 1.7, temp_num == 21) %>%
+  select(label, day, hep, nat, cyc, log_red) %>%
+  arrange(label, day) %>%
+  as.data.frame()
+```
+
+
+---
+
+# E. Taxa vs Vp removal — exploratory
+
+```{r}
+#| label: taxa-vp
+taxon_red <- function(dd, v) {
+  s <- dat %>% filter(day == dd, !is.na(.data[[v]]))
+  w <- s %>% filter(temp_num == 21)
+  safe_tau <- function(x, y) {
+    if (length(x) < 3 || sd(x) == 0 || sd(y) == 0)
+      return(list(estimate = NA_real_, p.value = NA_real_))
+    suppressWarnings(cor.test(x, y, method = "kendall", exact = TRUE))
+  }
+  A <- safe_tau(s[[v]], s$log_red)
+  B <- safe_tau(w[[v]], w$log_red)
+  data.frame(day = dd, taxon = v, n_all = nrow(s), n_warm = nrow(w),
+             tau_all  = round(unname(A$estimate), 3), p_all  = round(A$p.value, 4),
+             tau_warm = round(unname(B$estimate), 3), p_warm = round(B$p.value, 4),
+             stringsAsFactors = FALSE)
+}
+screen <- do.call(rbind, c(
+  lapply(c("nat","hep"), function(v) taxon_red(14, v)),
+  lapply(c("nat","hep"), function(v) taxon_red(21, v))))
+screen
+```
+
+
+
+```{r}
+#| label: coupling
+coupling <- function(v) {
+  conds <- unique(dat$condition)
+  s <- sapply(conds, function(cc) {
+    d <- dat[dat$condition == cc & !is.na(dat[[v]]), ]
+    if (nrow(d) < 3) return(NA_real_)
+    x <- d[[v]]; y <- -d$log_red
+    if (sd(x) == 0 || sd(y) == 0) return(0)
+    suppressWarnings(cor(x, y, method = "kendall"))
+  })
+  inf <- s[!is.na(s) & s != 0]
+  list(taxon = v, per_tank = round(s, 2),
+       inverse = sum(inf < 0), n_informative = length(inf),
+       p = if (length(inf) > 0) binom.test(sum(inf < 0), length(inf))$p.value else NA)
+}
+lapply(c("nat","hep"), coupling)
+```
+
+---
+
+# F. Assay comparison — hsp60 vs tlh qPCR-MPN
+
+```{r}
+#| label: assay
+for (dd in c(7, 14, 21)) {
+  s <- dat %>% filter(day == dd, !is.na(vp_pct), is.finite(geomean), geomean > 0)
+  if (nrow(s) < 3) next
+  tst <- suppressWarnings(
+    cor.test(s$vp_pct, log10(s$geomean), method = "kendall", exact = TRUE))
+  cat("day", dd, " n =", nrow(s),
+      " tau =", round(unname(tst$estimate), 3),
+      " p =", round(tst$p.value, 4), "\n")
+}
+```
+
+
+```{r}
+#| label: assay-sensitivity
+for (dd in c(14, 21)) {
+  s <- dat %>% filter(day == dd, vibrio_reads > 20000, geomean > 0)
+  if (nrow(s) < 3) { cat("day", dd, ": too few deep samples\n"); next }
+  tst <- suppressWarnings(
+    cor.test(s$vp_pct, log10(s$geomean), method = "kendall", exact = TRUE))
+  cat("day", dd, "deep samples only  n =", nrow(s),
+      " tau =", round(unname(tst$estimate), 3),
+      " p =", round(tst$p.value, 4), "\n")
+}
+```
+
+```{r}
+#| label: depth
+dat %>% select(label, day, vibrio_reads, vp_reads, vp_pct, lod) %>%
+  mutate(vp_pct = round(vp_pct, 4), lod = round(lod, 4)) %>%
+  arrange(vibrio_reads) %>% as.data.frame()
+```
+
+
+---
+
+# G. Compositional check — ratios between taxa
+
+```{r}
+#| label: ratios
+ratio_fc <- dat %>%
+  filter(!is.na(cyc), !is.na(nat)) %>%
+  group_by(label, temp_num, salt_num) %>%
+  summarise(
+    day_first = min(day), day_last = max(day),
+    r_first = (nat[day == min(day)] + 0.01) / (cyc[day == min(day)] + 0.01),
+    r_last  = (nat[day == max(day)] + 0.01) / (cyc[day == max(day)] + 0.01),
+    fold_change = round(r_last / r_first, 1),
+    .groups = "drop") %>%
+  arrange(temp_num, desc(fold_change))
+as.data.frame(ratio_fc)
+
+suppressWarnings(
+  wilcox.test(log(ratio_fc$fold_change[ratio_fc$temp_num == 21]),
+              log(ratio_fc$fold_change[ratio_fc$temp_num == 16]), exact = TRUE))
+```
+
+
+---
+
+# H. Multiple testing — section E only
+
+```{r}
+#| label: fdr
+pv <- c(screen$p_all, screen$p_warm)
+names(pv) <- c(paste0(screen$taxon, "_d", screen$day, "_all"),
+               paste0(screen$taxon, "_d", screen$day, "_warm"))
+pv <- pv[!is.na(pv)]
+data.frame(p = round(pv, 4), q_BH = round(p.adjust(pv, "BH"), 3))
+```
+
