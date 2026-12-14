@@ -1,0 +1,356 @@
+---
+title: "Oyster relay: V. parahaemolyticus MPN (tlh qPCR)"
+format: html
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+Data: `Updated MPN results.xlsx`, sheet `Sheet3`.
+MPN/g values follow the FDA 3-tube rule with tlh qPCR (Cq < 30 = positive).
+Each value is the geometric mean of two **technical** replicates (same homogenate).
+Log change = log10(day X) − log10(relay baseline); negative = reduction.
+
+## Step 1. Packages
+
+```{r packages}
+library(readxl)    # read Excel files
+library(readr)     # parse_number()
+library(dplyr)     # filter, mutate, joins
+library(tidyr)     # pivot_longer
+library(ggplot2)   # plots
+library(scales)    # comma() axis labels
+```
+
+## Step 2. Read the sheet and rename the columns
+
+```{r read}
+# The header row ("Group", "Condition", ...) is row 1 of Sheet3.
+# If it moves, set skip = (header row number - 1).
+# Save the file in Excel before running, so formula values are up to date.
+mpn <- read_excel("Updated MPN results.xlsx", sheet = "Sheet3", skip = 0)
+
+
+names(mpn) <- c("group", "condition", "water", "salt", "temp", "day",
+                "rep1_code", "rep1", "rep2_code", "rep2",
+                "log_rep1", "log_rep2", "geomean", "log_geomean",
+                "log_reduction", "pct_removed", "notes")
+
+ncol(mpn)   # check: 17
+
+# keep only rows with a Day value (this removes the section-title rows)
+mpn <- mpn |>
+  filter(!is.na(day)) |>
+  mutate(group = trimws(group))
+
+unique(mpn$group)   # check: Uninoculated spat, Inoculated spat, RELAY START, Treatment
+```
+
+## Step 3. Numbers and ">" / "<" flags
+
+```{r numbers}
+# turn a column into numbers, whether Excel gave text (">11,000,000") or numbers
+to_num <- function(x) if (is.numeric(x)) x else parse_number(as.character(x))
+
+mpn <- mpn |>
+  mutate(
+    rep1_flag = case_when(grepl(">", rep1) ~ ">", grepl("<", rep1) ~ "<", TRUE ~ "="),
+    rep2_flag = case_when(grepl(">", rep2) ~ ">", grepl("<", rep2) ~ "<", TRUE ~ "="),
+    across(c(rep1, rep2, geomean), to_num)
+  )
+
+mpn |> select(group, condition, day, rep1, rep1_flag, rep2, geomean)   # check
+```
+
+## Step 4. New treatment names, order, and the relay baseline
+
+```{r key}
+key <- tibble::tribble(
+  ~condition,           ~new_name,             ~water_lab, ~salt_lab, ~temp_lab,
+  "TR-1",               "Treatment 1",         "NSW",      "3.2%",    "16°C",
+  "TR-3",               "Treatment 2",         "NSW",      "3.2%",    "21°C",
+  "TR-5",               "Treatment 3",         "NSW",      "1.7%",    "16°C",
+  "TR-4",               "Treatment 4",         "NSW",      "1.7%",    "21°C",
+  "TR-6",               "Treatment 5",         "GBE",      "3.2%",    "16°C",
+  "TR-7",               "Treatment 6",         "GBE",      "1.7%",    "21°C",
+  "TR-2",               "Treatment 7",         "FNSW",     "3.2%",    "16°C",
+  "Hatchery condition", "Hatchery condition",  "FNSW",     "2.7%",    "21°C"
+) |>
+  mutate(label = paste0(new_name, "\n", water_lab, " ", salt_lab, " ", temp_lab))
+
+# relay baseline (day 0) geometric mean
+baseline <- mpn |>
+  filter(grepl("relay start", group, ignore.case = TRUE)) |>
+  pull(geomean)
+baseline   # check: 146253.2
+
+# relay treatment rows with new names, order, and log change from the baseline
+trt <- mpn |>
+  filter(group == "Treatment") |>
+  mutate(day = as.numeric(day)) |>
+  left_join(key, by = "condition") |>
+  mutate(label      = factor(label, levels = key$label),
+         log_change = log10(geomean) - log10(baseline))
+
+trt |> distinct(condition, new_name)                       # check: no NA in new_name
+trt |> select(new_name, day, geomean, log_change) |> print(n = Inf)
+```
+
+## Step 5. Shared settings
+
+```{r settings}
+# one red shading for the relay days: dark (day 7) -> light (day 21)
+day_cols <- c("7" = "#838B8B", "14" = "#C1CDCD", "21" = "#E0EEEE")
+
+# same y-axis range for every MPN bar plot
+y_range <- c(1e3, 2e7)
+```
+
+## Plot 1. Before the relay
+
+Pre-inoculation (green), post-inoculation (red), relay baseline (blue).
+
+```{r plot1-before-relay, fig.width=6, fig.height=5}
+base <- mpn |>
+  mutate(stage = case_when(
+           grepl("uninoc", group, ignore.case = TRUE)      ~ "Pre-\ninoculation",
+           grepl("^inoc", group, ignore.case = TRUE)       ~ "Post-\ninoculation",
+           grepl("relay start", group, ignore.case = TRUE) ~ "Relay baseline\n(day 0)")) |>
+  filter(!is.na(stage)) |>
+  mutate(stage = factor(stage, levels = c("Pre-\ninoculation", "Post-\ninoculation",
+                                          "Relay baseline\n(day 0)")))
+
+base |> select(group, stage, geomean, rep1, rep2)   # check: 3 rows
+
+base_reps <- base |>
+  pivot_longer(c(rep1, rep2), names_to = "rep", values_to = "mpn")
+
+stage_cols <- c( "Post-\ninoculation"      = "#838B8B",   # red
+                "Relay baseline\n(day 0)" = "#C1CDCD")   # blue
+
+ggplot(base, aes(stage, geomean, fill = stage)) +
+  geom_col(width = 0.6, colour = "black", linewidth = 0.2) +
+  geom_point(data = base_reps, aes(stage, mpn), size = 1.5, inherit.aes = FALSE) +
+  geom_text(data = filter(base, rep1_flag == ">"),
+            aes(label = paste0(">", comma(geomean))), vjust = -0.8, size = 3.5) +
+  scale_fill_manual(values = stage_cols, guide = "none") +
+  scale_y_log10(labels = comma) +
+  coord_cartesian(ylim = y_range) +
+  labs(x = NULL, y = "V. parahaemolyticus (MPN/g, log scale)",
+       caption = "Dots = technical replicates; '>' = above the highest dilution (lower limit)") +
+  theme_classic(base_size = 12)
+
+ggsave("plot1_before_relay.png", width = 6, height = 5, dpi = 300)
+```
+
+## Step 6. Function for the relay bar plots (plots 2, 3 and 4)
+
+```{r function}
+plot_mpn <- function(data, title) {
+  reps <- data |>
+    pivot_longer(c(rep1, rep2), names_to = "rep", values_to = "mpn")
+
+  ggplot(data, aes(label, geomean, fill = factor(day))) +
+    geom_col(position = position_dodge(0.8), width = 0.75,
+             colour = "black", linewidth = 0.2) +
+    geom_point(data = reps, aes(label, mpn, group = factor(day)),
+               position = position_dodge(0.8), size = 1.2, inherit.aes = FALSE) +
+    geom_hline(yintercept = baseline, linetype = "dotted",
+               colour = "#2166AC", linewidth = 0.9) +                 # relay baseline
+    scale_fill_manual(values = day_cols, name = "Day") +
+    scale_y_log10(labels = comma) +
+    coord_cartesian(ylim = y_range) +
+    labs(title = title, x = NULL,
+         y = "V. parahaemolyticus (MPN/g, log scale)",
+         caption = "Blue dotted line = relay baseline (day 0); dots = technical replicates") +
+    theme_classic(base_size = 12)
+}
+```
+
+## Plot 2. NSW conditions (Treatments 1–4)
+
+```{r plot2-nsw, fig.width=10, fig.height=5}
+nsw_trt <- c("Treatment 1", "Treatment 2", "Treatment 3", "Treatment 4")
+
+plot_mpn(filter(trt, new_name %in% nsw_trt), "NSW relay conditions")
+ggsave("plot2_nsw.png", width = 10, height = 5, dpi = 300)
+```
+
+## Plot 3. GBE conditions (Treatments 5–6)
+
+```{r plot3-gbe, fig.width=6, fig.height=5}
+plot_mpn(filter(trt, water_lab == "GBE"), "GBE relay conditions")
+ggsave("plot3_gbe.png", width = 6, height = 5, dpi = 300)
+```
+
+## Plot 4. Treatment 7 and the hatchery condition
+
+```{r plot4-t7-hatchery, fig.width=6, fig.height=5}
+plot_mpn(filter(trt, new_name %in% c("Treatment 7", "Hatchery condition")),
+         "Treatment 7 and hatchery condition")
+ggsave("plot4_T7_hatchery.png", width = 6, height = 5, dpi = 300)
+```
+
+## Plot 5. Log change from the relay baseline
+
+One panel per temperature. Colour = salinity, shape and line type = water source
+(colour-blind-safe Okabe–Ito colours).
+
+```{r plot5-log-change, fig.width=11, fig.height=5.5}
+lr <- bind_rows(
+  trt |> distinct(label, water_lab, temp_lab, salt_lab) |> mutate(day = 0, log_change = 0),
+  trt |> select(label, water_lab, temp_lab, salt_lab, day, log_change)
+) |>
+  mutate(temp_lab  = factor(temp_lab,  levels = c("16°C", "21°C")),
+         water_lab = factor(water_lab, levels = c("NSW", "GBE", "FNSW")),
+         salt_lab  = factor(salt_lab,  levels = c("3.2%", "2.7%", "1.7%")))
+
+salt_cols <- c("3.2%" = "#E69F00",   # orange
+               "2.7%" = "#009E73",   # bluish green
+               "1.7%" = "#D55E00")   # vermillion
+
+ggplot(lr, aes(day, log_change, colour = salt_lab, shape = water_lab,
+               linetype = water_lab, group = label)) +
+  annotate("rect", xmin = -Inf, xmax = Inf, ymin = -0.5, ymax = 0.5, fill = "grey92") +
+  geom_hline(yintercept = 0, linewidth = 0.3) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 3) +
+  facet_wrap(~ temp_lab, nrow = 1) +
+  scale_colour_manual(values = salt_cols, name = "Salinity") +
+  scale_shape_manual(values = c(NSW = 17, GBE = 16, FNSW = 15), name = "Water") +
+  scale_linetype_manual(values = c(NSW = "solid", GBE = "dashed", FNSW = "dotted"),
+                        name = "Water") +
+  scale_x_continuous(breaks = c(0, 7, 14, 21)) +
+  labs(x = "Day of relay",
+       y = "Log10 change from relay baseline",
+       caption = paste0("Grey band = within MPN uncertainty (±0.5 log); below 0 = reduction.\n",
+                        "FNSW 3.2% / 16 °C = Treatment 7 (no microbiome); ",
+                        "FNSW 2.7% / 21 °C = hatchery condition (no day-7 MPN).")) +
+  theme_bw(base_size = 12) +
+  theme(panel.grid.minor = element_blank(),
+        strip.background = element_rect(fill = "grey95"))
+
+ggsave("plot5_log_change.png", width = 11, height = 5.5, dpi = 300)
+```
+###Including the statistics 
+```{r}
+# =============================================================================
+# DROP-IN REPLACEMENT for your last chunk (plot5_log_change)
+#
+# Paste these two chunks in place of your existing `lr` + ggplot chunk.
+# Everything upstream (mpn, key, baseline, trt, salt_cols) is unchanged.
+#
+# The p-value in the subtitle is COMPUTED from `trt`, not typed in, so the
+# figure can never drift away from the analysis.
+# =============================================================================
+
+
+## ---- stats-for-plot5 --------------------------------------------------------
+
+# Both tests use the 7 RELAY conditions only. The hatchery condition is left
+# out because it has no day-7 MPN, so it cannot enter a day-7-to-day-21
+# paired test.
+
+paired <- trt |>
+  filter(new_name != "Hatchery condition", day %in% c(7, 14, 21)) |>
+  mutate(log_red = -log_change) |>          # positive = reduction
+  arrange(new_name, day)
+
+# check: 7 conditions x 3 days = 21 rows, and every condition has all 3 days.
+# This matters: the Friedman matrix below is filled byrow = TRUE, so a missing
+# row would fill it silently wrong and give a plausible but meaningless chi-sq.
+stopifnot(nrow(paired) == 21,
+          all(table(paired$new_name) == 3))
+
+# --- Wilcoxon signed-rank: did every condition decline from day 7 to day 21?
+#     This is the test that goes on the figure.
+d7  <- paired$log_red[paired$day ==  7]
+d21 <- paired$log_red[paired$day == 21]
+wt  <- wilcox.test(d21, d7, paired = TRUE, exact = TRUE)
+
+n_pairs <- length(d7)
+p_floor <- 2 / (2 ^ n_pairs)      # smallest 2-sided p a signed-rank test can give
+
+# --- Friedman: was the decline progressive across days 7, 14 and 21?
+#     NOT shown on the figure - keep it for the backup slide and for questions.
+#     One condition (GBE 1.7% / 21 C) rebounds at day 21, so a "progressive"
+#     annotation on the plot would invite a challenge the figure cannot answer.
+#
+#     Use the MATRIX interface. The formula version
+#       friedman.test(log_red ~ factor(day) | factor(new_name))
+#     fails with "incorrect specification for 'formula'", because R requires
+#     bare variable names either side of the "|", not function calls.
+fm_mat <- matrix(paired$log_red, ncol = 3, byrow = TRUE,
+                 dimnames = list(unique(paired$new_name),
+                                 c("day7", "day14", "day21")))
+ft <- friedman.test(fm_mat)
+
+cat("\n--- Wilcoxon signed-rank, day 7 vs day 21 (ON THE FIGURE) ---\n"); print(wt)
+cat("conditions that declined:", sum(d21 > d7), "of", n_pairs, "\n")
+cat("median additional reduction:", round(median(d21 - d7), 3), "log\n")
+cat("permutation floor for n =", n_pairs, ":", signif(p_floor, 4), "\n")
+
+cat("\n--- Friedman, days 7 / 14 / 21 (backup slide only) ---\n"); print(ft)
+cat("rank sums:", colSums(t(apply(fm_mat, 1, rank))), "\n\n")
+
+
+## ---- plot5-log-change -------------------------------------------------------
+#| fig-width: 11
+#| fig-height: 5.8
+
+lr <- bind_rows(
+  trt |> distinct(label, water_lab, temp_lab, salt_lab) |> mutate(day = 0, log_change = 0),
+  trt |> select(label, water_lab, temp_lab, salt_lab, day, log_change)
+) |>
+  mutate(temp_lab  = factor(temp_lab,  levels = c("16°C", "21°C")),
+         water_lab = factor(water_lab, levels = c("NSW", "GBE", "FNSW")),
+         salt_lab  = factor(salt_lab,  levels = c("3.2%", "2.7%", "1.7%")))
+
+salt_cols <- c("3.2%" = "#E69F00",   # orange
+               "2.7%" = "#009E73",   # bluish green
+               "1.7%" = "#D55E00")   # vermillion
+
+# --- subtitle and caption, built from the test object above ------------------
+fmt_p <- function(p) if (p < 0.001) "p < 0.001" else
+  paste0("p = ", format(round(p, 3), nsmall = 3))
+
+sub_txt <- paste0(
+  "All ", n_pairs, " relay conditions declined between day 7 and day 21  —  ",
+  "Wilcoxon signed-rank, ", fmt_p(wt$p.value),
+  " (the minimum for n = ", n_pairs, ")"
+)
+
+cap_txt <- paste0(
+  "Grey band = within MPN uncertainty (±0.5 log); below 0 = reduction.\n"
+)
+
+ggplot(lr, aes(day, log_change, colour = salt_lab, shape = water_lab,
+               linetype = water_lab, group = label)) +
+  annotate("rect", xmin = -Inf, xmax = Inf, ymin = -0.5, ymax = 0.5, fill = "grey92") +
+  geom_hline(yintercept = 0, linewidth = 0.3) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 3) +
+  facet_wrap(~ temp_lab, nrow = 1) +
+  scale_colour_manual(values = salt_cols, name = "Salinity") +
+  scale_shape_manual(values = c(NSW = 17, GBE = 16, FNSW = 15), name = "Water") +
+  scale_linetype_manual(values = c(NSW = "solid", GBE = "dashed", FNSW = "dotted"),
+                        name = "Water") +
+  scale_x_continuous(breaks = c(0, 7, 14, 21)) +
+  labs(subtitle = sub_txt,
+       x        = "Day of relay",
+       y        = "Log10 change from relay baseline",
+       caption  = cap_txt) +
+  theme_bw(base_size = 12) +
+  theme(panel.grid.minor = element_blank(),
+        strip.background = element_rect(fill = "grey95"),
+        plot.title    = element_text(face = "bold", colour = "#1F7A8C", size = 15),
+        plot.subtitle = element_text(size = 10, colour = "grey30",
+                                     margin = margin(t = 4, b = 10)),
+        plot.caption  = element_text(size = 8, colour = "grey45", hjust = 1,
+                                     lineheight = 1.35))
+
+ggsave("plot5_log_change.png", width = 11, height = 5.8, dpi = 300, bg = "white")
+ggsave("plot5_log_change.pdf", width = 11, height = 5.8)   # vector, for the deck
+```
+
